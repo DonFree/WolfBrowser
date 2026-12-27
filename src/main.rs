@@ -2,6 +2,7 @@
 
 mod adblock;
 mod config;
+mod dpapi;
 mod page;
 mod perf;
 mod pwvault;
@@ -132,6 +133,10 @@ fn main() {
             CoUninitialize();
         }
         std::process::exit(1);
+    }
+
+    if let Err(message) = pwvault::migrate_if_needed(&paths.pwvault) {
+        ui::show_error_dialog("WolfB - パスワード保管庫", message);
     }
 
     let config = Config::load_fast(&paths.config);

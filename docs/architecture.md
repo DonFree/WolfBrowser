@@ -12,7 +12,7 @@
 | data.db | storage.rs | Bookmarks and history (SQLite, WAL mode) |
 | session.json | session.rs | Tabs to restore |
 | webview2/ | WebView2 | Cookies, site data and cache |
-| pwvault.json | pwvault.rs | Vault cache and sensitive connection settings |
+| pwvault.json | pwvault.rs | Current-user DPAPI envelope around the vault cache and connection settings |
 | deepl.key | translation/deepl.rs | Windows-protected API key |
 | vocabulary.sqlite3 | translation.rs | Words saved by the user |
 

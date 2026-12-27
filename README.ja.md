@@ -28,6 +28,6 @@ Copy-Item assets\ejdict.sqlite3,assets\ejdict-LICENSE.txt target\release\
 
 既定のブラウザの候補に追加するには、展開先または開発用の `scripts` にある `register_default_browser.ps1` を実行し、Windows の「既定のアプリ」で選択します。登録の解除には `unregister_default_browser.ps1` を使います。
 
-設定や閲覧データは `%LOCALAPPDATA%\WolfB` に保存されます。このフォルダを共有しないでください。
+設定や閲覧データは `%LOCALAPPDATA%\WolfB` に保存されます。このフォルダを共有しないでください。 旧形式の保管庫は起動時に Windows DPAPI で保護されます。旧版では開けなくなります。別の PC や Windows アカウントでの再設定に備え、セットアップコードとマスターパスワードを安全に保管してください。
 
 [MIT ライセンス](LICENSE) · [英和辞書のライセンス](https://github.com/WolfDevJP/WolfBrowser/blob/main/assets/ejdict-LICENSE.txt)

@@ -28,6 +28,6 @@ When a [release](https://github.com/WolfDevJP/WolfBrowser/releases) is available
 
 To add WolfB to Windows Default Apps, run `register_default_browser.ps1` from the extracted directory (or `scripts` in a source checkout), then choose the browser in Windows Settings. Run `unregister_default_browser.ps1` to remove the registration.
 
-WolfB stores personal data under `%LOCALAPPDATA%\WolfB`. Keep that directory private. See the [translation guide](docs/translation.md) for dictionary attribution and DeepL data handling.
+WolfB stores personal data under `%LOCALAPPDATA%\WolfB`. Keep that directory private. WolfB migrates legacy vault caches to current-user Windows DPAPI on startup. Older builds cannot open them. Keep your setup code and master password safe for [recovery](SECURITY.md). See the [translation guide](docs/translation.md) for dictionary attribution and DeepL data handling.
 
 [MIT](LICENSE) · [EJDict license](https://github.com/WolfDevJP/WolfBrowser/blob/main/assets/ejdict-LICENSE.txt)

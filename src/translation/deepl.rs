@@ -5,11 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use serde::Deserialize;
-use windows::Win32::Foundation::{HLOCAL, HWND, LPARAM, LocalFree, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetKeyState, SetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -26,56 +23,19 @@ const NEED_KEY: &str = "初回は下の欄に DeepL API キーを入力し、「
 const BAD_RESPONSE: &str = "DeepL の応答から翻訳結果を取得できませんでした。";
 type Result<T> = std::result::Result<T, &'static str>;
 
-fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
-    if bytes.is_empty() || bytes.len() > 8192 {
-        return Err(BAD_KEY);
-    }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        if encrypt {
-            CryptProtectData(
-                &input,
-                w!("WolfB DeepL"),
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        }
-        .map_err(|_| BAD_KEY)?;
-        if output.pbData.is_null() {
-            return Err(BAD_KEY);
-        }
-        let buf = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
-        let data = buf.to_vec();
-        buf.fill(0);
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-        Ok(data)
-    }
-}
-
 fn load_key(path: &Path) -> Result<String> {
     let blob = std::fs::read(path).map_err(|_| NEED_KEY)?;
-    String::from_utf8(protect(&blob, false)?).map_err(|_| BAD_KEY)
+    if blob.len() > 8192 {
+        return Err(BAD_KEY);
+    }
+    String::from_utf8(crate::dpapi::unprotect(&blob).ok_or(BAD_KEY)?).map_err(|_| BAD_KEY)
 }
 
 fn save_key(path: &Path, key: &str) -> Result<()> {
-    let blob = protect(key.as_bytes(), true)?;
+    if key.len() > 8192 {
+        return Err(BAD_KEY);
+    }
+    let blob = crate::dpapi::protect(key.as_bytes(), w!("WolfB DeepL")).ok_or(BAD_KEY)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         if let Some(parent) = path.parent() {

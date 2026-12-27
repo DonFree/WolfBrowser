@@ -15,6 +15,7 @@ session.json
 perf.csv
 blocklist.txt
 pwvault.json
+pwvault.json.*
 webview2/
 .env
 .env.*

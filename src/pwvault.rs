@@ -24,6 +24,10 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+mod cache;
+use cache::{load_cache_file, save_cache_file};
+pub use cache::migrate_if_needed;
+
 pub const WM_APP_PWV_DONE: u32 = WM_APP + 2;
 const DEFAULT_KDF_ITER: u32 = 650_000;
 
@@ -58,8 +62,9 @@ pub struct VaultCfg {
     pub kdf: Option<KdfParams>,
 }
 
-/// ディスク保存用キャッシュ（暗号文のみ・平文は一切保存しない）
+/// 内部形式。接続用の秘密を含むため、そのままディスクに書き込まない。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultCacheFile {
     pub cfg: VaultCfg,
     pub rev: i64,
@@ -188,7 +193,7 @@ impl PwVaultState {
     pub fn has_config(&mut self) -> bool {
         if !self.cfg_checked {
             self.cfg_checked = true;
-            self.has_cfg = load_cache_file(&self.cache_path).is_ok();
+            self.has_cfg = self.cache_path.try_exists().unwrap_or(true);
         }
         self.has_cfg
     }
@@ -199,9 +204,10 @@ impl PwVaultState {
 
     pub fn lock(&mut self) {
         if let Some(mut k) = self.raw_key.take() {
-            zeroize_key(&mut k);
+            crate::dpapi::wipe(&mut k);
         }
         self.vault = None;
+        self.cfg = None;
         self.rx = None;
         self.busy = false;
     }
@@ -299,7 +305,7 @@ impl PwVaultState {
         let path = self.cache_path.clone();
         self.start_worker(hwnd, "wolfb-pwv-save", move || {
             let result = save_password(&cfg, &key, rev, &id, &password, &path);
-            zeroize_key(&mut key);
+            crate::dpapi::wipe(&mut key);
             match result {
                 Ok((rev, cached)) => PwVaultOpResult::PasswordChanged { idx, password, rev, cached },
                 Err(msg) => PwVaultOpResult::Error(msg.into()),
@@ -409,15 +415,6 @@ impl Drop for PwVaultState {
     }
 }
 
-fn zeroize_key(key: &mut [u8; 32]) {
-    for b in key.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 // === セットアップコード・暗号化・復号 ===
 
 pub fn parse_setup_code(code: &str) -> Result<VaultCfg, String> {
@@ -471,8 +468,8 @@ pub fn derive_raw_key(
     for i in 0..32 {
         out[i] = k1[i] ^ k2[i];
     }
-    zeroize_key(&mut k1);
-    zeroize_key(&mut k2);
+    crate::dpapi::wipe(&mut k1);
+    crate::dpapi::wipe(&mut k2);
     Ok(out)
 }
 
@@ -506,24 +503,6 @@ fn decrypt_payload<T: serde::de::DeserializeOwned>(
 }
 
 // === ローカルキャッシュ I/O & ブロッキング同期 ===
-
-fn load_cache_file(path: &Path) -> Result<VaultCacheFile, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("キャッシュ読込失敗: {e}"))?;
-    serde_json::from_str::<VaultCacheFile>(&text).map_err(|e| format!("キャッシュJSON破損: {e}"))
-}
-
-fn save_cache_file(path: &Path, cache: &VaultCacheFile) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_vec(cache)?;
-    let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
-}
 
 const CONFLICT: &str = "他の更新があります。同期して再度変更してください";
 const UNCONFIRMED: &str = "保存結果が不明です。同期して確認してください";
@@ -618,6 +597,11 @@ fn join_vault_blocking(setup_code: &str, master: &str, cache_path: &Path) -> PwV
     if master.is_empty() {
         return PwVaultOpResult::Error("マスターパスワードを入力してください".to_string());
     }
+    if cache_path.try_exists().unwrap_or(true) {
+        if let Err(message) = load_cache_file(cache_path) {
+            return PwVaultOpResult::Error(message.into());
+        }
+    }
     let mut cfg = match parse_setup_code(setup_code) {
         Ok(c) => c,
         Err(e) => return PwVaultOpResult::Error(e),
@@ -629,15 +613,14 @@ fn join_vault_blocking(setup_code: &str, master: &str, cache_path: &Path) -> PwV
     let Some(blob) = remote.blob else {
         return PwVaultOpResult::Error("サーバーにVaultデータがありません".to_string());
     };
-    let raw_key = match derive_raw_key(master, &cfg.secret_key, &blob.kdf.salt, blob.kdf.iter) {
+    let mut raw_key = match derive_raw_key(master, &cfg.secret_key, &blob.kdf.salt, blob.kdf.iter) {
         Ok(k) => k,
         Err(e) => return PwVaultOpResult::Error(e),
     };
     let vault = match decrypt_vault(&raw_key, &blob) {
         Ok(v) => v,
         Err(e) => {
-            let mut k = raw_key;
-            zeroize_key(&mut k);
+            crate::dpapi::wipe(&mut raw_key);
             return PwVaultOpResult::Error(e);
         }
     };
@@ -647,7 +630,10 @@ fn join_vault_blocking(setup_code: &str, master: &str, cache_path: &Path) -> PwV
         rev: remote.rev,
         blob: Some(blob),
     };
-    let _ = save_cache_file(cache_path, &cache);
+    if let Err(message) = save_cache_file(cache_path, &cache) {
+        crate::dpapi::wipe(&mut raw_key);
+        return PwVaultOpResult::Error(message.into());
+    }
     let count = vault.items.values().filter(|it| !it.deleted).count();
     PwVaultOpResult::Unlocked {
         cfg,
@@ -665,11 +651,7 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
     }
     let mut cache = match load_cache_file(cache_path) {
         Ok(c) => c,
-        Err(_) => {
-            return PwVaultOpResult::Error(
-                "未設定です。セットアップコードで接続してください".to_string(),
-            )
-        }
+        Err(message) => return PwVaultOpResult::Error(message.into()),
     };
 
     // ローカル優先（オフライン／公衆Wi-Fiログイン前でも即座に復号して使える）
@@ -683,7 +665,6 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
                     cache.rev = remote.rev;
                     cache.cfg.kdf = Some(blob.kdf.clone());
                     cache.blob = Some(blob);
-                    let _ = save_cache_file(cache_path, &cache);
                     needs_bg_sync = false;
                     note = "同期済み";
                 }
@@ -699,7 +680,7 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
     let Some(blob) = cache.blob.as_ref() else {
         return PwVaultOpResult::Error("Vaultデータが空です".to_string());
     };
-    let raw_key = match derive_raw_key(master, &cache.cfg.secret_key, &blob.kdf.salt, blob.kdf.iter)
+    let mut raw_key = match derive_raw_key(master, &cache.cfg.secret_key, &blob.kdf.salt, blob.kdf.iter)
     {
         Ok(k) => k,
         Err(e) => return PwVaultOpResult::Error(e),
@@ -707,11 +688,16 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
     let vault = match decrypt_vault(&raw_key, blob) {
         Ok(v) => v,
         Err(e) => {
-            let mut k = raw_key;
-            zeroize_key(&mut k);
+            crate::dpapi::wipe(&mut raw_key);
             return PwVaultOpResult::Error(e);
         }
     };
+    if !needs_bg_sync {
+        if let Err(message) = save_cache_file(cache_path, &cache) {
+            crate::dpapi::wipe(&mut raw_key);
+            return PwVaultOpResult::Error(message.into());
+        }
+    }
     let count = vault.items.values().filter(|it| !it.deleted).count();
     PwVaultOpResult::Unlocked {
         cfg: cache.cfg,
@@ -774,7 +760,9 @@ fn sync_pull_blocking(
         rev: remote.rev,
         blob: Some(blob),
     };
-    let _ = save_cache_file(cache_path, &cache);
+    if let Err(message) = save_cache_file(cache_path, &cache) {
+        return PwVaultOpResult::Error(message.into());
+    }
     let count = vault.items.values().filter(|it| !it.deleted).count();
     let label = if remote.rev == cur_rev {
         "同期済み"
@@ -1638,13 +1626,17 @@ mod tests {
             rev: 42,
             blob: Some(blob),
         };
-        let tmp_path = std::env::temp_dir().join("wolfb_pwv_offline_test.json");
-        save_cache_file(&tmp_path, &cache).unwrap();
+        let tmp_path = std::env::temp_dir().join(format!("wolfb-pwv-offline-{}.json", std::process::id()));
+        assert!(!tmp_path.exists());
+        std::fs::write(&tmp_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        migrate_if_needed(&tmp_path).unwrap();
+        assert!(matches!(unlock_vault_blocking("wrong", &tmp_path), PwVaultOpResult::Error(_)));
 
         let t0 = std::time::Instant::now();
         let res = unlock_vault_blocking("ＰＷｖａｕｌｔ!2026", &tmp_path);
         let elapsed_ms = t0.elapsed().as_millis();
         let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(tmp_path.with_extension("json.lock"));
 
         assert!(elapsed_ms < 1000, "offline unlock took {elapsed_ms}ms");
         match res {
