@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check Git history for secrets
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP gitleaks.zip
+          $tools = Join-Path $env:RUNNER_TEMP gitleaks
+          Invoke-WebRequest https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e') { throw 'Unexpected Gitleaks checksum' }
+          Expand-Archive $zip $tools
+          & "$tools\gitleaks.exe" git --redact --no-banner .
+      - run: ./scripts/prepare_dictionary.ps1
+      - run: cargo test --locked
+      - run: cargo build --release --locked

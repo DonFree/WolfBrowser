@@ -1,0 +1,29 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/prepare_dictionary.ps1
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package WolfB
+        shell: pwsh
+        run: |
+          $files = @('target/release/WolfB.exe','assets/ejdict.sqlite3','assets/ejdict-LICENSE.txt',
+                     'scripts/register_default_browser.ps1','scripts/unregister_default_browser.ps1',
+                     'LICENSE','README.md','README.ja.md','SECURITY.md')
+          Compress-Archive -LiteralPath $files -DestinationPath WolfB-windows-x64.zip
+          $hash = (Get-FileHash WolfB-windows-x64.zip).Hash.ToLowerInvariant()
+          "$hash  WolfB-windows-x64.zip" | Set-Content -Encoding ascii SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" WolfB-windows-x64.zip SHA256SUMS --verify-tag --generate-notes
