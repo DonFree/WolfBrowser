@@ -2,7 +2,13 @@
 
 [日本語](README.ja.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md)
 
-WolfB is a Windows desktop browser with a native Rust interface and Microsoft Edge WebView2 rendering. It restores tabs, searches bookmarks and history, and looks up selected English words in a local English–Japanese dictionary. DeepL translation is optional. The interface is in Japanese.
+WolfB is a Windows browser with a native Rust interface and Microsoft Edge WebView2 rendering. The interface is in Japanese.
+
+![Reading a sample article in WolfB](docs/wolfb.png)
+
+- Restore tabs on launch and search bookmarks and browsing history.
+- Select an English word, right-click and press **E** for an offline English–Japanese lookup. Save words to a personal vocabulary list.
+- Optionally configure a DeepL key. When you request a translation with a key configured, WolfB sends the selected word or passage to DeepL.
 
 ## Build from source
 
@@ -11,7 +17,7 @@ Use Windows x64, the WebView2 Evergreen Runtime, stable Rust (MSVC), Visual Stud
 ```powershell
 .\scripts\prepare_dictionary.ps1
 cargo test --locked
-cargo build --release --locked
+.\scripts\build_release.ps1
 Copy-Item assets\ejdict.sqlite3,assets\ejdict-LICENSE.txt target\release\
 .\target\release\WolfB.exe
 ```
@@ -24,4 +30,4 @@ To add WolfB to Windows Default Apps, run `register_default_browser.ps1` from th
 
 WolfB stores personal data under `%LOCALAPPDATA%\WolfB`. Keep that directory private. See the [translation guide](docs/translation.md) for dictionary attribution and DeepL data handling.
 
-[MIT](LICENSE) · [EJDict license](assets/ejdict-LICENSE.txt)
+[MIT](LICENSE) · [EJDict license](https://github.com/WolfDevJP/WolfBrowser/blob/main/assets/ejdict-LICENSE.txt)

@@ -450,6 +450,9 @@ fn apply_spec_settings(webview: &ICoreWebView2) {
         let Ok(settings) = webview.Settings() else {
             return;
         };
+        // Pages do not need a native messaging bridge or access to host objects.
+        let _ = settings.SetIsWebMessageEnabled(false);
+        let _ = settings.SetAreHostObjectsAllowed(false);
         let _ = settings.SetIsStatusBarEnabled(false);
         let _ = settings.SetAreDefaultContextMenusEnabled(true);
         let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));

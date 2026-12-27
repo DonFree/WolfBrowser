@@ -2,7 +2,13 @@
 
 [English](README.md) · [設計](docs/architecture.md) · [セキュリティ](SECURITY.md)
 
-WolfB は Windows 用の日本語ブラウザです。Rust で画面を実装し、WebView2 でページを表示します。タブの復元、履歴とブックマークの検索、選択した英単語の辞書検索に対応しています。[DeepL 翻訳](docs/translation.md)は任意で利用できます。
+WolfB は日本語の画面と WebView2 を備えた Windows 用ブラウザです。
+
+![WolfB でサンプルの英文を開いた画面](docs/wolfb.png)
+
+- 起動時にタブを復元し、履歴やブックマークからページを探せます。
+- 英単語を選択し、右クリックして **E** を押すと、付属の英和辞書をオフラインで引けます。気になる単語は単語帳に保存できます。
+- DeepL のキーを設定すると、翻訳の実行時に選択した単語や文章を DeepL に送信します。[翻訳とデータの扱い](docs/translation.md)をご覧ください。
 
 ## ビルド
 
@@ -11,7 +17,7 @@ Windows x64、WebView2 Evergreen Runtime、Rust stable（MSVC）、Windows SDK �
 ```powershell
 .\scripts\prepare_dictionary.ps1
 cargo test --locked
-cargo build --release --locked
+.\scripts\build_release.ps1
 Copy-Item assets\ejdict.sqlite3,assets\ejdict-LICENSE.txt target\release\
 .\target\release\WolfB.exe
 ```
@@ -24,4 +30,4 @@ Copy-Item assets\ejdict.sqlite3,assets\ejdict-LICENSE.txt target\release\
 
 設定や閲覧データは `%LOCALAPPDATA%\WolfB` に保存されます。このフォルダを共有しないでください。
 
-[MIT ライセンス](LICENSE) · [英和辞書のライセンス](assets/ejdict-LICENSE.txt)
+[MIT ライセンス](LICENSE) · [英和辞書のライセンス](https://github.com/WolfDevJP/WolfBrowser/blob/main/assets/ejdict-LICENSE.txt)

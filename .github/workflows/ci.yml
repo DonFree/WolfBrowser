@@ -24,4 +24,4 @@ jobs:
           & "$tools\gitleaks.exe" git --redact --no-banner .
       - run: ./scripts/prepare_dictionary.ps1
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - run: ./scripts/build_release.ps1

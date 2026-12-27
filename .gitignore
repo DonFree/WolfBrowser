@@ -12,6 +12,8 @@
 *.exe
 config.toml
 session.json
+perf.csv
+blocklist.txt
 pwvault.json
 webview2/
 .env
