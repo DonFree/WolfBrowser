@@ -24,7 +24,7 @@ Copy-Item assets\ejdict.sqlite3,assets\ejdict-LICENSE.txt target\release\
 
 ## 配布版
 
-[Releases](https://github.com/WolfDevJP/WolfBrowser/releases) に配布版がある場合は、`Get-FileHash .\WolfB-windows-x64.zip` の結果を `SHA256SUMS` と照合し、展開します。辞書と同梱ライセンスは WolfB.exe と同じ場所に置いてください。実行ファイルは未署名のため SmartScreen が警告を表示することがあります。
+[最新のリリース](https://github.com/WolfDevJP/WolfBrowser/releases/latest)から `WolfB-windows-x64.zip` と `SHA256SUMS` を取得し、`Get-FileHash .\WolfB-windows-x64.zip` の結果を `SHA256SUMS` と照合してから展開します。辞書と同梱ライセンスは WolfB.exe と同じ場所に置いてください。実行ファイルは未署名のため SmartScreen が警告を表示することがあります。
 
 既定のブラウザの候補に追加するには、展開先または開発用の `scripts` にある `register_default_browser.ps1` を実行し、Windows の「既定のアプリ」で選択します。登録の解除には `unregister_default_browser.ps1` を使います。
 

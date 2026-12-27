@@ -24,7 +24,7 @@ Copy-Item assets\ejdict.sqlite3,assets\ejdict-LICENSE.txt target\release\
 
 ## Windows packages
 
-When a [release](https://github.com/WolfDevJP/WolfBrowser/releases) is available, compare `Get-FileHash .\WolfB-windows-x64.zip` with `SHA256SUMS` before extracting. Keep the dictionary and its license beside WolfB.exe. Builds are unsigned and Windows SmartScreen may show a warning.
+Download `WolfB-windows-x64.zip` and `SHA256SUMS` from the [latest release](https://github.com/WolfDevJP/WolfBrowser/releases/latest), compare `Get-FileHash .\WolfB-windows-x64.zip` with `SHA256SUMS`, then extract. Keep the dictionary and its license beside WolfB.exe. Builds are unsigned and Windows SmartScreen may show a warning.
 
 To add WolfB to Windows Default Apps, run `register_default_browser.ps1` from the extracted directory (or `scripts` in a source checkout), then choose the browser in Windows Settings. Run `unregister_default_browser.ps1` to remove the registration.
 
