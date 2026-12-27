@@ -62,7 +62,10 @@ foreach ($ext in @(".htm", ".html", ".shtml", ".xhtml", ".webp", ".svg")) {
 
 # 3. RegisteredApplications へ登録
 $regApps = "HKCU:\Software\RegisteredApplications"
-New-Item -Path $regApps -Force | Out-Null
+# This key is shared with every other registered app. -Force replaces its values.
+if (-not (Test-Path -LiteralPath $regApps)) {
+    New-Item -Path $regApps | Out-Null
+}
 Set-ItemProperty -Path $regApps -Name "WolfB" -Value "Software\Clients\StartMenuInternet\WolfB\Capabilities"
 
 # 4. Windows シェルへ関連付け更新を即時通知

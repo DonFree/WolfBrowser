@@ -27,6 +27,25 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath WolfB-windows-x64.zip
           $hash = (Get-FileHash WolfB-windows-x64.zip).Hash.ToLowerInvariant()
           "$hash  WolfB-windows-x64.zip" | Set-Content -Encoding ascii SHA256SUMS
+      - name: Check registration and removal in an isolated registry key
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Extracted WolfB'
+          Expand-Archive WolfB-windows-x64.zip -DestinationPath $dir
+          # Use a disposable registry subtree on this GitHub-hosted VM.
+          $root = "Registry::HKEY_CURRENT_USER\Software\WolfBTest-$([guid]::NewGuid())"
+          $apps = "$root\Software\RegisteredApplications"
+          New-Item -Path $apps -Force | Out-Null
+          Set-ItemProperty -LiteralPath $apps -Name OtherApp -Value keep
+          Remove-PSDrive HKCU -Force
+          New-PSDrive -Name HKCU -PSProvider Registry -Root $root | Out-Null
+          if ((Get-ItemPropertyValue HKCU:\Software\RegisteredApplications OtherApp) -ne 'keep') { throw 'Registry isolation failed' }
+          & "$dir\register_default_browser.ps1"
+          $cmd = (Get-Item -LiteralPath "$root\Software\Classes\WolfBURL\shell\open\command").GetValue('')
+          if ($cmd -ne ('"' + $dir + '\WolfB.exe" "%1"')) { throw 'Incorrect browser path' }
+          & "$dir\unregister_default_browser.ps1"
+          if ((Get-Item -LiteralPath $apps).GetValueNames() -contains 'WolfB') { throw 'Unregister failed' }
+          if ((Get-ItemPropertyValue -LiteralPath $apps -Name OtherApp) -ne 'keep') { throw 'Other app lost' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wolfb-windows-x64
