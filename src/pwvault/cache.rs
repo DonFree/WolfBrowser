@@ -1,4 +1,4 @@
-use super::{B64_STD, Engine, VaultCacheFile};
+use super::{B64_STD, Engine, Sensitive, VaultCacheFile};
 use crate::dpapi;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -20,15 +20,7 @@ struct Protected {
     dpapi: String,
 }
 
-struct Sensitive(Vec<u8>);
-
-impl Drop for Sensitive {
-    fn drop(&mut self) {
-        dpapi::wipe(&mut self.0);
-    }
-}
-
-fn unseal(data: &[u8]) -> Result<Sensitive> {
+fn unseal(data: &[u8]) -> Result<Sensitive<Vec<u8>>> {
     let envelope: Protected = serde_json::from_slice(data).map_err(|_| READ_ERROR)?;
     if envelope.version != VERSION {
         return Err(READ_ERROR);
@@ -124,7 +116,7 @@ pub(super) fn save_cache_file(path: &Path, cache: &VaultCacheFile) -> Result<()>
     // Never overwrite an unreadable cache, even after explicit setup or a background sync.
     match fs::read(path) {
         Ok(data) => {
-            parse(&unseal(&data)?.0)?;
+            parse(&unseal(&Sensitive(data))?.0)?;
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return Err(READ_ERROR),

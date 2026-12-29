@@ -25,6 +25,10 @@ use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 mod cache;
+mod sensitive;
+pub(crate) use sensitive::Sensitive;
+use sensitive::Wipe;
+type VaultKey = Sensitive<Box<[u8; 32]>>;
 use cache::{load_cache_file, save_cache_file};
 pub use cache::migrate_if_needed;
 
@@ -56,8 +60,8 @@ pub struct EncryptedBlob {
 #[serde(rename_all = "camelCase")]
 pub struct VaultCfg {
     pub api_url: String,
-    pub token: String,
-    pub secret_key: String,
+    pub token: Sensitive<String>,
+    pub secret_key: Sensitive<String>,
     #[serde(default)]
     pub kdf: Option<KdfParams>,
 }
@@ -90,7 +94,7 @@ pub struct VaultItem {
     #[serde(default)]
     pub username: String,
     #[serde(default)]
-    pub password: String,
+    pub password: Sensitive<String>,
     #[serde(default)]
     pub used_at: i64,
     #[serde(default)]
@@ -106,8 +110,8 @@ pub struct VaultData {
 #[derive(Debug, Clone, Deserialize)]
 struct SetupPayload {
     u: String,
-    t: String,
-    s: String,
+    t: Sensitive<String>,
+    s: Sensitive<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,7 +135,7 @@ pub enum PwVaultOpResult {
     Unlocked {
         cfg: VaultCfg,
         rev: i64,
-        raw_key: [u8; 32],
+        raw_key: VaultKey,
         vault: VaultData,
         status_msg: String,
         needs_bg_sync: bool,
@@ -141,7 +145,7 @@ pub enum PwVaultOpResult {
         vault: Option<VaultData>,
         status_msg: String,
     },
-    PasswordChanged { idx: usize, password: String, rev: i64, cached: bool },
+    PasswordChanged { idx: usize, password: Sensitive<String>, rev: i64, cached: bool },
     Error(String),
 }
 
@@ -159,7 +163,7 @@ pub struct PwVaultState {
     has_cfg: bool,
     cfg: Option<VaultCfg>,
     rev: i64,
-    raw_key: Option<[u8; 32]>,
+    raw_key: Option<VaultKey>,
     vault: Option<IndexedVault>,
     busy: bool,
     rx: Option<Receiver<PwVaultOpResult>>,
@@ -203,9 +207,7 @@ impl PwVaultState {
     }
 
     pub fn lock(&mut self) {
-        if let Some(mut k) = self.raw_key.take() {
-            crate::dpapi::wipe(&mut k);
-        }
+        self.raw_key = None;
         self.vault = None;
         self.cfg = None;
         self.rx = None;
@@ -213,7 +215,7 @@ impl PwVaultState {
     }
 
     /// セットアップコード + マスターPWで接続・初回同期・復号をバックグラウンド実行
-    pub fn start_join(&mut self, hwnd: HWND, setup_code: String, master: String) {
+    pub fn start_join(&mut self, hwnd: HWND, setup_code: Sensitive<String>, master: Sensitive<String>) {
         if self.busy {
             return;
         }
@@ -241,7 +243,7 @@ impl PwVaultState {
     }
 
     /// ローカル暗号キャッシュ（無ければサーバー取得）でロック解除 + 最新同期をバックグラウンド実行
-    pub fn start_unlock(&mut self, hwnd: HWND, master: String) {
+    pub fn start_unlock(&mut self, hwnd: HWND, master: Sensitive<String>) {
         if self.busy {
             return;
         }
@@ -274,7 +276,7 @@ impl PwVaultState {
         if self.busy {
             return;
         }
-        let (Some(cfg), Some(raw_key)) = (self.cfg.clone(), self.raw_key) else {
+        let (Some(cfg), Some(raw_key)) = (self.cfg.clone(), self.raw_key.clone()) else {
             return;
         };
         let cur_rev = self.rev;
@@ -286,7 +288,7 @@ impl PwVaultState {
     }
 
     pub fn start_password_change(
-        &mut self, hwnd: HWND, idx: usize, password: String,
+        &mut self, hwnd: HWND, idx: usize, password: Sensitive<String>,
     ) -> Result<(), &'static str> {
         if self.busy || password.is_empty() {
             return Err("新しいパスワードを入力してください");
@@ -300,12 +302,11 @@ impl PwVaultState {
         }
         let id = item.id.clone();
         let cfg = self.cfg.clone().ok_or(CONFLICT)?;
-        let mut key = self.raw_key.ok_or(CONFLICT)?;
+        let key = self.raw_key.clone().ok_or(CONFLICT)?;
         let rev = self.rev;
         let path = self.cache_path.clone();
         self.start_worker(hwnd, "wolfb-pwv-save", move || {
             let result = save_password(&cfg, &key, rev, &id, &password, &path);
-            crate::dpapi::wipe(&mut key);
             match result {
                 Ok((rev, cached)) => PwVaultOpResult::PasswordChanged { idx, password, rev, cached },
                 Err(msg) => PwVaultOpResult::Error(msg.into()),
@@ -424,13 +425,14 @@ pub fn parse_setup_code(code: &str) -> Result<VaultCfg, String> {
     }
     let body = &trimmed[5..];
     let raw = B64_URL
-        .decode(body)
+        .decode(body).map(Sensitive)
         .map_err(|_| "セットアップコードの形式が不正です".to_string())?;
     let payload: SetupPayload = serde_json::from_slice(&raw)
         .map_err(|_| "セットアップコードのJSON解析に失敗しました".to_string())?;
     if payload.u.is_empty() || payload.t.is_empty() || payload.s.is_empty() {
         return Err("セットアップコードに必要な情報が不足しています".to_string());
     }
+    vault_endpoint(&payload.u)?;
     Ok(VaultCfg {
         api_url: payload.u,
         token: payload.t,
@@ -446,30 +448,28 @@ pub fn derive_raw_key(
     secret_key_b64: &str,
     salt_b64: &str,
     iter: u32,
-) -> Result<[u8; 32], String> {
-    let norm_pw: String = master_password.nfkc().collect();
+) -> Result<VaultKey, String> {
+    let norm_pw = Sensitive(master_password.nfkc().collect::<String>());
     let salt = B64_STD
         .decode(salt_b64.trim())
         .map_err(|_| "KDF salt のデコードに失敗しました".to_string())?;
     let secret_key = B64_STD
-        .decode(secret_key_b64.trim())
+        .decode(secret_key_b64.trim()).map(Sensitive)
         .map_err(|_| "Secret Key のデコードに失敗しました".to_string())?;
 
     let iterations = if iter == 0 { DEFAULT_KDF_ITER } else { iter };
-    let mut k1 = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(norm_pw.as_bytes(), &salt, iterations, &mut k1);
+    let mut k1 = Sensitive(Box::new([0u8; 32]));
+    pbkdf2_hmac::<Sha256>(norm_pw.as_bytes(), &salt, iterations, k1.0.as_mut());
 
     let hk = Hkdf::<Sha256>::new(Some(&salt), &secret_key);
-    let mut k2 = [0u8; 32];
-    hk.expand(b"pwv-secret-key", &mut k2)
+    let mut k2 = Sensitive(Box::new([0u8; 32]));
+    hk.expand(b"pwv-secret-key", k2.0.as_mut())
         .map_err(|_| "HKDF 展開に失敗しました".to_string())?;
 
-    let mut out = [0u8; 32];
+    let mut out = Sensitive(Box::new([0u8; 32]));
     for i in 0..32 {
-        out[i] = k1[i] ^ k2[i];
+        out.0[i] = k1[i] ^ k2[i];
     }
-    crate::dpapi::wipe(&mut k1);
-    crate::dpapi::wipe(&mut k2);
     Ok(out)
 }
 
@@ -495,7 +495,7 @@ fn decrypt_payload<T: serde::de::DeserializeOwned>(
         .try_into()
         .map_err(|_| "IV変換に失敗しました".to_string())?;
     let plain = cipher
-        .decrypt((&nonce_arr).into(), ct_bytes.as_ref())
+        .decrypt((&nonce_arr).into(), ct_bytes.as_ref()).map(Sensitive)
         .map_err(|_| "マスターパスワードが違うか、データが破損しています".to_string())?;
 
     serde_json::from_slice(&plain)
@@ -524,14 +524,18 @@ fn update_password(
     }
     let updated = item.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
     let now = now.max(updated.checked_add(1).ok_or(INVALID)?);
-    if let Some(previous) = item.insert("password".into(), password.into()) {
+    if let Some(previous) = item.get("password") {
         if !previous.as_str().ok_or(INVALID)?.is_empty() {
             let history = item.entry("history").or_insert_with(|| json!([]))
                 .as_array_mut().ok_or(INVALID)?;
+            history.iter_mut().skip(9).for_each(Wipe::wipe);
             history.truncate(9);
-            history.insert(0, json!({"password": previous, "at": now}));
+            let mut record = json!({"at": now});
+            record["password"] = item.remove("password").ok_or(INVALID)?;
+            item["history"].as_array_mut().ok_or(INVALID)?.insert(0, record);
         }
     }
+    item.insert("password".into(), password.into());
     item.insert("updatedAt".into(), now.into());
     Ok(())
 }
@@ -542,7 +546,7 @@ fn encrypt_payload(
     let mut iv = [0u8; 12];
     unsafe { BCryptGenRandom(None, &mut iv, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
         .ok().map_err(|_| "乱数を生成できませんでした")?;
-    let plain = serde_json::to_vec(data).map_err(|_| INVALID)?;
+    let plain = serde_json::to_vec(data).map(Sensitive).map_err(|_| INVALID)?;
     let ct = Aes256Gcm::new(key.into()).encrypt((&iv).into(), plain.as_slice())
         .map_err(|_| "暗号化に失敗しました")?;
     Ok(EncryptedBlob { v: 1, kdf, iv: B64_STD.encode(iv), ct: B64_STD.encode(ct) })
@@ -553,19 +557,16 @@ fn save_password(
 ) -> Result<(i64, bool), &'static str> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let url = &cfg.api_url;
-    if !url.trim().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-        && !(cfg!(test) && url.starts_with("http://127.0.0.1:")) {
-        return Err("PW変更にはHTTPS接続が必要です");
-    }
+    vault_endpoint(url)?;
     let remote = fetch_remote_vault(url, &cfg.token)
         .map_err(|_| "サーバーに接続できません。未保存です")?;
     if remote.rev != rev || rev < 1 || remote.error.is_some() {
         return Err(CONFLICT);
     }
     let old = remote.blob.filter(|b| b.v == 1).ok_or(INVALID)?;
-    let mut data = decrypt_payload(key, &old).map_err(|_| INVALID)?;
+    let mut data: Sensitive<serde_json::Value> = decrypt_payload(key, &old).map(Sensitive).map_err(|_| INVALID)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| INVALID)?;
-    update_password(&mut data, id, password, now.as_millis() as i64)?;
+    update_password(&mut data.0, id, password, now.as_millis() as i64)?;
     let blob = encrypt_payload(key, old.kdf, &data)?;
     drop(data);
     let next = rev.checked_add(1).ok_or(INVALID)?;
@@ -573,7 +574,7 @@ fn save_password(
     #[serde(rename_all = "camelCase")]
     struct Put<'a> { token: &'a str, base_rev: i64, blob: &'a EncryptedBlob }
     let body = serde_json::to_vec(&Put { token: &cfg.token, base_rev: rev, blob: &blob })
-        .map_err(|_| INVALID)?;
+        .map(Sensitive).map_err(|_| INVALID)?;
     if body.len() > 8 * 1024 * 1024 {
         return Err("Vaultが容量上限を超えています");
     }
@@ -613,14 +614,13 @@ fn join_vault_blocking(setup_code: &str, master: &str, cache_path: &Path) -> PwV
     let Some(blob) = remote.blob else {
         return PwVaultOpResult::Error("サーバーにVaultデータがありません".to_string());
     };
-    let mut raw_key = match derive_raw_key(master, &cfg.secret_key, &blob.kdf.salt, blob.kdf.iter) {
+    let raw_key = match derive_raw_key(master, &cfg.secret_key, &blob.kdf.salt, blob.kdf.iter) {
         Ok(k) => k,
         Err(e) => return PwVaultOpResult::Error(e),
     };
     let vault = match decrypt_vault(&raw_key, &blob) {
         Ok(v) => v,
         Err(e) => {
-            crate::dpapi::wipe(&mut raw_key);
             return PwVaultOpResult::Error(e);
         }
     };
@@ -631,7 +631,6 @@ fn join_vault_blocking(setup_code: &str, master: &str, cache_path: &Path) -> PwV
         blob: Some(blob),
     };
     if let Err(message) = save_cache_file(cache_path, &cache) {
-        crate::dpapi::wipe(&mut raw_key);
         return PwVaultOpResult::Error(message.into());
     }
     let count = vault.items.values().filter(|it| !it.deleted).count();
@@ -656,17 +655,18 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
 
     // ローカル優先（オフライン／公衆Wi-Fiログイン前でも即座に復号して使える）
     // ローカルキャッシュが無い場合だけ初回ネットワーク取得を試みる
-    let mut needs_bg_sync = true;
-    let mut note = "解除完了";
-    if cache.blob.is_none() {
+    let blocked = vault_endpoint(&cache.cfg.api_url).err();
+    let fetch = cache.blob.is_none();
+    if fetch {
+        if let Some(reason) = blocked {
+            return PwVaultOpResult::Error(reason.into());
+        }
         match fetch_remote_vault(&cache.cfg.api_url, &cache.cfg.token) {
             Ok(remote) => {
                 if let Some(blob) = remote.blob {
                     cache.rev = remote.rev;
                     cache.cfg.kdf = Some(blob.kdf.clone());
                     cache.blob = Some(blob);
-                    needs_bg_sync = false;
-                    note = "同期済み";
                 }
             }
             Err(_) => {
@@ -680,7 +680,7 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
     let Some(blob) = cache.blob.as_ref() else {
         return PwVaultOpResult::Error("Vaultデータが空です".to_string());
     };
-    let mut raw_key = match derive_raw_key(master, &cache.cfg.secret_key, &blob.kdf.salt, blob.kdf.iter)
+    let raw_key = match derive_raw_key(master, &cache.cfg.secret_key, &blob.kdf.salt, blob.kdf.iter)
     {
         Ok(k) => k,
         Err(e) => return PwVaultOpResult::Error(e),
@@ -688,13 +688,11 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
     let vault = match decrypt_vault(&raw_key, blob) {
         Ok(v) => v,
         Err(e) => {
-            crate::dpapi::wipe(&mut raw_key);
             return PwVaultOpResult::Error(e);
         }
     };
-    if !needs_bg_sync {
+    if fetch {
         if let Err(message) = save_cache_file(cache_path, &cache) {
-            crate::dpapi::wipe(&mut raw_key);
             return PwVaultOpResult::Error(message.into());
         }
     }
@@ -704,8 +702,13 @@ fn unlock_vault_blocking(master: &str, cache_path: &Path) -> PwVaultOpResult {
         rev: cache.rev,
         raw_key,
         vault,
-        status_msg: format!("{note} ({count}件 / rev.{})", cache.rev),
-        needs_bg_sync,
+        status_msg: if let Some(reason) = blocked {
+            format!("ローカル解除済み・{reason}")
+        } else {
+            let note = if fetch { "同期済み" } else { "解除完了" };
+            format!("{note} ({count}件 / rev.{})", cache.rev)
+        },
+        needs_bg_sync: !fetch && blocked.is_none(),
     }
 }
 
@@ -779,14 +782,25 @@ fn sync_pull_blocking(
 // === WinHTTP POST クライアント（追加クレートゼロ） ===
 
 fn fetch_remote_vault(api_url: &str, token: &str) -> Result<ApiGetResponse, String> {
-    let body = serde_json::json!({ "token": token }).to_string();
-    request_vault(api_url, "get", body.as_bytes())
+    #[derive(Serialize)]
+    struct Get<'a> { token: &'a str }
+    let body = serde_json::to_vec(&Get { token }).map(Sensitive).map_err(|_| INVALID)?;
+    request_vault(api_url, "get", &body)
+}
+
+const HTTPS_REQUIRED: &str = "保管庫の通信にはHTTPSが必要です";
+
+fn vault_endpoint(url: &str) -> Result<ParsedUrl, &'static str> {
+    let parsed = ParsedUrl::parse(url).ok_or("API URL が不正です")?;
+    if parsed.scheme != "https" {
+        return Err(HTTPS_REQUIRED);
+    }
+    Ok(parsed)
 }
 
 fn request_vault(api_url: &str, action: &str, body_bytes: &[u8]) -> Result<ApiGetResponse, String> {
-    let parsed = ParsedUrl::parse(api_url).ok_or_else(|| "API URL が不正です".to_string())?;
-    let is_https = parsed.scheme == "https";
-    let port = parsed.port.unwrap_or(if is_https { 443 } else { 80 });
+    let parsed = vault_endpoint(api_url)?;
+    let port = parsed.port.unwrap_or(443);
     let mut path_and_query = parsed.pathname.clone();
     if path_and_query.is_empty() {
         path_and_query.push('/');
@@ -822,11 +836,6 @@ fn request_vault(api_url: &str, action: &str, body_bytes: &[u8]) -> Result<ApiGe
         }
 
         let path_w = HSTRING::from(path_and_query.as_str());
-        let flags = if is_https {
-            WINHTTP_FLAG_SECURE
-        } else {
-            Default::default()
-        };
         let request = WinHttpOpenRequest(
             connect,
             w!("POST"),
@@ -834,7 +843,7 @@ fn request_vault(api_url: &str, action: &str, body_bytes: &[u8]) -> Result<ApiGe
             None,
             None,
             std::ptr::null(),
-            flags,
+            WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
             let _ = WinHttpCloseHandle(connect);
@@ -1416,7 +1425,7 @@ fn match_score_parsed(item_url: &str, mode: &str, page: &ParsedUrl) -> i32 {
                 match_mode: Some(mode.to_string()),
             }],
             username: String::new(),
-            password: String::new(),
+            password: Sensitive::default(),
             used_at: 0,
             deleted: false,
         },
@@ -1484,7 +1493,7 @@ mod tests {
         assert_eq!(a["createdAt"], 10);
         assert_eq!(a["notes"], "keep");
         let vault = IndexedVault::from_vault(decrypt_vault(&key, &changed).unwrap());
-        assert_eq!(vault.items[0].item.password, " 日本語🔑 ");
+        assert_eq!(vault.items[0].item.password.as_str(), " 日本語🔑 ");
     }
 
     #[test]
@@ -1501,13 +1510,27 @@ mod tests {
     }
 
     #[test]
+    fn vault_rejects_http_before_setup_or_network_io() {
+        for url in ["http://example.invalid/api", "HTTP://127.0.0.1:8080/", " http://localhost "] {
+            let json = serde_json::json!({"u":url,"t":"example","s":"example"});
+            let code = format!("PWV1.{}", B64_URL.encode(json.to_string()));
+            assert_eq!(parse_setup_code(&code).unwrap_err(), HTTPS_REQUIRED);
+            for action in ["get", "put"] {
+                assert_eq!(request_vault(url, action, b"{}").unwrap_err(), HTTPS_REQUIRED);
+            }
+        }
+        assert!(vault_endpoint("HTTPS://example.invalid:8443/api").is_ok());
+        assert!(vault_endpoint("https://").is_err());
+    }
+
+    #[test]
     fn test_parse_setup_code() {
         let json = r#"{"u":"https://vault.example.com/api.php","t":"tok123","s":"AAAAAAAAAAAAAAAAAAAAAA=="}"#;
         let code = format!("PWV1.{}", B64_URL.encode(json.as_bytes()));
         let cfg = parse_setup_code(&code).unwrap();
         assert_eq!(cfg.api_url, "https://vault.example.com/api.php");
-        assert_eq!(cfg.token, "tok123");
-        assert_eq!(cfg.secret_key, "AAAAAAAAAAAAAAAAAAAAAA==");
+        assert_eq!(cfg.token.as_str(), "tok123");
+        assert_eq!(cfg.secret_key.as_str(), "AAAAAAAAAAAAAAAAAAAAAA==");
     }
 
     #[test]
@@ -1564,7 +1587,7 @@ mod tests {
         assert_eq!(k_zen, k_han);
 
         let iv = [7u8; 12];
-        let cipher = Aes256Gcm::new((&k_han).into());
+        let cipher = Aes256Gcm::new(k_han.0.as_ref().into());
         let plain = br#"{"items":{"id1":{"id":"id1","name":"Test","urls":[{"url":"https://example.com","match":"domain"}],"username":"alice","password":"secret"}}}"#;
         let ct = cipher.encrypt((&iv).into(), plain.as_ref()).unwrap();
         let blob = EncryptedBlob {
@@ -1580,7 +1603,7 @@ mod tests {
         let dec = decrypt_vault(&k_zen, &blob).unwrap();
         let it = dec.items.get("id1").unwrap();
         assert_eq!(it.username, "alice");
-        assert_eq!(it.password, "secret");
+        assert_eq!(it.password.as_str(), "secret");
     }
 
     #[test]
@@ -1602,7 +1625,7 @@ mod tests {
         let it = vault.items.get("abc-1").unwrap();
         assert_eq!(it.name, "Example Portal");
         assert_eq!(it.username, "example_user");
-        assert_eq!(it.password, "s3cr3t\"'\\pw");
+        assert_eq!(it.password.as_str(), "s3cr3t\"'\\pw");
         assert_eq!(it.used_at, 1700000000000);
 
         let (matched, others) = find_candidates(&vault, "https://vault.example.com/wp-login.php?redirect=1");
@@ -1619,8 +1642,8 @@ mod tests {
             cfg: VaultCfg {
                 // 到達不能なダミーURLでもローカルキャッシュから即座に復号できること
                 api_url: "https://10.255.255.1/unreachable.php".to_string(),
-                token: "tok".to_string(),
-                secret_key: fixture_key(),
+                token: Sensitive("tok".to_string()),
+                secret_key: Sensitive(fixture_key()),
                 kdf: Some(blob.kdf.clone()),
             },
             rev: 42,
@@ -1635,6 +1658,19 @@ mod tests {
         let t0 = std::time::Instant::now();
         let res = unlock_vault_blocking("ＰＷｖａｕｌｔ!2026", &tmp_path);
         let elapsed_ms = t0.elapsed().as_millis();
+        let mut legacy = cache;
+        legacy.cfg.api_url = "http://example.invalid/vault".into();
+        save_cache_file(&tmp_path, &legacy).unwrap();
+        let offline = unlock_vault_blocking("ＰＷｖａｕｌｔ!2026", &tmp_path);
+        assert!(matches!(offline, PwVaultOpResult::Unlocked {
+            needs_bg_sync: false, status_msg, ..
+        } if status_msg.contains(HTTPS_REQUIRED)));
+        assert_eq!(save_password(&legacy.cfg, &[0; 32], 42, "abc", "test", &tmp_path),
+            Err(HTTPS_REQUIRED));
+        legacy.blob = None;
+        save_cache_file(&tmp_path, &legacy).unwrap();
+        assert!(matches!(unlock_vault_blocking("test", &tmp_path),
+            PwVaultOpResult::Error(msg) if msg == HTTPS_REQUIRED));
         let _ = std::fs::remove_file(&tmp_path);
         let _ = std::fs::remove_file(tmp_path.with_extension("json.lock"));
 

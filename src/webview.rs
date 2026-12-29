@@ -366,7 +366,7 @@ pub fn create_controller_async<F>(
 
             let owner = WebViewOwner::new(target_tab_id);
             apply_spec_settings(&webview);
-            let path_key = windows::core::GUID::new().ok();
+            let path_key = new_path_key();
             let script = link_new_tab_script(path_key);
             let wait_for_script = gmail_popup.is_some();
             let script_error = cb.clone();
@@ -470,6 +470,14 @@ fn apply_spec_settings(webview: &ICoreWebView2) {
             let _ = settings4.SetIsPasswordAutosaveEnabled(false);
         }
     }
+}
+
+// No local path handler is installed if the system RNG fails.
+fn new_path_key() -> Option<windows::core::GUID> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; 16];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().ok()?;
+    Some(windows::core::GUID::from_u128(u128::from_be_bytes(bytes)))
 }
 
 /// 通常の左クリックは同一ホスト（www. の有無は無視）なら標準遷移、外部リンクなら新規タブ。
@@ -1037,11 +1045,11 @@ pub fn is_browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool 
 
 #[test]
 fn local_paths_require_the_requesting_view_and_a_drive() {
-    let key = windows::core::GUID::new().unwrap();
+    let key = new_path_key().unwrap();
     let popup = |s: &str| format!("{PATH_POPUP}#{key:?}/{s}");
     let url = popup("D:/My%20Files/a%23b.html");
     assert_eq!(path_popup_url(&url, key).as_deref(), Some("file:///D:/My%20Files/a%23b.html"));
-    assert!(path_popup_url(&url, windows::core::GUID::new().unwrap()).is_none());
+    assert!(path_popup_url(&url, new_path_key().unwrap()).is_none());
     for path in ["//server/share", "C:relative", "C:/a:b", "C:/a?b", "https://example.org/"] {
         assert!(path_popup_url(&popup(path), key).is_none());
     }
@@ -1359,17 +1367,21 @@ pub fn trigger_image_download(webview: &ICoreWebView2, image_url: &str) {
 
 /// PW Vault: 対象ページに一致する認証情報がある時だけ実行される最小ログイン自動入力スクリプト
 pub fn fill_credentials(webview: &ICoreWebView2, username: &str, password: &str, auto: bool) {
-    let u_json = serde_json::to_string(username)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    let p_json = serde_json::to_string(password)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+    use crate::pwvault::Sensitive;
+    fn quoted(value: &str) -> Sensitive<String> {
+        let json = Sensitive(serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into()));
+        if !json.contains(['\u{2028}', '\u{2029}']) {
+            return json;
+        }
+        let escaped = Sensitive(json.replace('\u{2028}', "\\u2028"));
+        Sensitive(escaped.replace('\u{2029}', "\\u2029"))
+    }
+    let username_json = quoted(username);
+    let password_json = quoted(password);
+    let (u_json, p_json) = (username_json.as_str(), password_json.as_str());
     let auto_lit = if auto { "true" } else { "false" };
 
-    let script = format!(
+    let script = Sensitive(format!(
         r#"(()=>{{
 const u={u_json},p={p_json},auto={auto_lit};
 const vis=e=>{{if(!e||e.disabled||e.readOnly)return false;const s=getComputedStyle(e);if(s.display==='none'||s.visibility==='hidden'||s.opacity==='0')return false;const r=e.getBoundingClientRect();return r.width>0&&r.height>0;}};
@@ -1395,10 +1407,10 @@ const retry=()=>{{if(!typed)tryFill();}};
 setTimeout(retry,700);
 setTimeout(()=>{{retry();document.removeEventListener('keydown',onKey,true);}},1800);
 }})();"#
-    );
-    let wide = HSTRING::from(script);
+    ));
+    let wide = Sensitive(script.encode_utf16().chain([0]).collect::<Vec<_>>());
     unsafe {
-        let _ = webview.ExecuteScript(&wide, None);
+        let _ = webview.ExecuteScript(windows::core::PCWSTR(wide.as_ptr()), None);
     }
 }
 

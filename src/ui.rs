@@ -62,7 +62,7 @@ use crate::config::{resolve_omnibox_input, AppPaths, Config};
 use crate::page;
 use crate::perf;
 use crate::translation;
-use crate::pwvault::{CandidateRow, PwVaultDone, PwVaultState, WM_APP_PWV_DONE};
+use crate::pwvault::{CandidateRow, PwVaultDone, PwVaultState, Sensitive, WM_APP_PWV_DONE};
 use crate::session::{load_session_fast, save_session_sync, SavedTab, SessionData, SessionSaver};
 use crate::storage::{
     extract_host_lower, now_unix, StorageHandle, SuggestIndex, SuggestItem, WM_APP_INDEX_READY,
@@ -3280,6 +3280,9 @@ impl BrowserState {
         }
         if !self.pwv_ui.hwnd.is_invalid() {
             unsafe {
+                let _ = SetWindowTextW(self.pwv_ui.pw_edit, w!(""));
+                let _ = SetWindowTextW(self.pwv_ui.confirm_edit, w!(""));
+                let _ = SetWindowTextW(self.pwv_ui.code_edit, w!(""));
                 let _ = ShowWindow(self.pwv_ui.hwnd, SW_HIDE);
             }
         }
@@ -3345,12 +3348,12 @@ impl BrowserState {
         }
     }
 
-    fn submit_pwv_change(&mut self, idx: usize, pw: String) {
+    fn submit_pwv_change(&mut self, idx: usize, pw: Sensitive<String>) {
         if pw.is_empty() {
             self.pwv_set_status("新しいパスワードを入力してください");
             return;
         }
-        if pw != get_hwnd_text(self.pwv_ui.confirm_edit) {
+        if pw != Sensitive(get_hwnd_text(self.pwv_ui.confirm_edit)) {
             self.pwv_set_status("確認用パスワードが一致しません");
             unsafe {
                 let _ = SetWindowTextW(self.pwv_ui.confirm_edit, w!(""));
@@ -3509,7 +3512,7 @@ impl BrowserState {
         if self.pwv.is_busy() {
             return;
         }
-        let pw = get_hwnd_text(self.pwv_ui.pw_edit);
+        let pw = Sensitive(get_hwnd_text(self.pwv_ui.pw_edit));
         if let Some(idx) = self.pwv_ui.editing {
             self.submit_pwv_change(idx, pw);
             return;
@@ -3524,7 +3527,7 @@ impl BrowserState {
         }
 
         if self.pwv_ui.setup_mode {
-            let code = get_hwnd_text(self.pwv_ui.code_edit);
+            let code = Sensitive(get_hwnd_text(self.pwv_ui.code_edit));
             if code.trim().is_empty() {
                 self.pwv_set_status("セットアップコードを入力してください");
                 return;
@@ -3607,6 +3610,7 @@ impl BrowserState {
             } => {
                 self.pwv_ui.setup_mode = false;
                 if !self.pwv_ui.hwnd.is_invalid() {
+                    unsafe { let _ = SetWindowTextW(self.pwv_ui.code_edit, w!("")); }
                     let w = self.scale(350);
                     let h = self.scale(340);
                     unsafe {
@@ -5345,8 +5349,8 @@ fn get_hwnd_text(hwnd: HWND) -> String {
         if len <= 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = GetWindowTextW(hwnd, &mut buf);
+        let mut buf = Sensitive(vec![0u16; (len + 1) as usize]);
+        let copied = GetWindowTextW(hwnd, &mut buf.0);
         String::from_utf16_lossy(&buf[..copied as usize])
     }
 }
@@ -5373,8 +5377,7 @@ unsafe fn draw_rect_border(
 }
 
 fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
+    let wide = Sensitive(text.encode_utf16().chain([0]).collect::<Vec<_>>());
     let bytes = wide.len() * 2;
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
