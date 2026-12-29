@@ -366,6 +366,8 @@ pub fn create_controller_async<F>(
 
             let owner = WebViewOwner::new(target_tab_id);
             apply_spec_settings(&webview);
+            let path_key = windows::core::GUID::new().ok();
+            let script = link_new_tab_script(path_key);
             let wait_for_script = gmail_popup.is_some();
             let script_error = cb.clone();
             let finish = move |webview: ICoreWebView2| {
@@ -378,6 +380,7 @@ pub fn create_controller_async<F>(
                     &controller,
                     &webview,
                     owner.clone(),
+                    path_key,
                     adblocker.clone(),
                     download_dir.clone(),
                     cb.clone(),
@@ -417,7 +420,7 @@ pub fn create_controller_async<F>(
                         Ok(())
                     },
                 ));
-                if unsafe { webview.AddScriptToExecuteOnDocumentCreated(&link_new_tab_script(), &done) }.is_err() {
+                if unsafe { webview.AddScriptToExecuteOnDocumentCreated(&script, &done) }.is_err() {
                     on_event(WebViewEvent::Error {
                         target_tab_id: Some(target_tab_id),
                         msg: "タブの初期設定を開始できませんでした".into(),
@@ -425,7 +428,7 @@ pub fn create_controller_async<F>(
                 }
             } else {
                 unsafe {
-                    let _ = webview.AddScriptToExecuteOnDocumentCreated(&link_new_tab_script(), None);
+                    let _ = webview.AddScriptToExecuteOnDocumentCreated(&script, None);
                 }
                 finish(webview);
             }
@@ -471,7 +474,7 @@ fn apply_spec_settings(webview: &ICoreWebView2) {
 
 /// 通常の左クリックは同一ホスト（www. の有無は無視）なら標準遷移、外部リンクなら新規タブ。
 /// （ページ内#ジャンプ・download・mailto/tel/javascript・フォーム送信・JS処理済みボタンは除外）
-fn link_new_tab_script() -> HSTRING {
+fn link_new_tab_script(path_key: Option<windows::core::GUID>) -> HSTRING {
     const SCRIPT: &str = r#"(()=>{
 if(window.__wolfbLinkNewTab)return;
 window.__wolfbLinkNewTab=1;
@@ -501,7 +504,23 @@ window.addEventListener('click',e=>{
   window.open(u.href,'_blank','noopener');
 },false);
 })();"#;
-    HSTRING::from(SCRIPT)
+    let Some(key) = path_key else { return HSTRING::from(SCRIPT) };
+    let paths = include_str!("path_links.js").replace("__PATH_KEY__", &format!("{key:?}"));
+    HSTRING::from(format!("{SCRIPT}\n{paths}"))
+}
+
+// Only the injected click handler knows this WebView's key. Never resolve a
+// page-supplied address in NavigationStarting or pass it to the shell.
+const PATH_POPUP: &str = "https://local-path.wolfb.invalid/";
+
+fn path_popup_url(url: &str, key: windows::core::GUID) -> Option<String> {
+    let path = url.strip_prefix(PATH_POPUP)?.strip_prefix(&format!("#{key:?}/"))?;
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":/"
+        || path[2..].contains([':', '\\', '#', '?']) {
+        return None;
+    }
+    Some(format!("file:///{path}"))
 }
 
 fn attach_events<F>(
@@ -509,6 +528,7 @@ fn attach_events<F>(
     controller: &ICoreWebView2Controller,
     webview: &ICoreWebView2,
     owner: WebViewOwner,
+    path_key: Option<windows::core::GUID>,
     adblocker: Arc<AdBlocker>,
     download_dir: Arc<str>,
     cb: F,
@@ -657,7 +677,7 @@ fn attach_events<F>(
                     let mut raw = windows::core::PWSTR::null();
                     if args.Uri(&mut raw).is_ok() {
                         let url = take_pwstr(raw);
-                        if let Some(local) = weekly_report_url(&url, WEEKLY_REPORT_DIR.get()) {
+                        if let Some(local) = REPORT_DIRS.get().and_then(|dirs| dirs.resolve(&url)) {
                             args.SetCancel(true)?;
                             if let Some(wv) = sender {
                                 navigate(&wv, &local);
@@ -725,7 +745,17 @@ fn attach_events<F>(
                     let _ = args.SetHandled(true);
                     let mut raw = windows::core::PWSTR::null();
                     if args.Uri(&mut raw).is_ok() {
-                        let url = take_pwstr(raw);
+                        let mut url = take_pwstr(raw);
+                        if url.starts_with(PATH_POPUP) {
+                            let mut user = windows_core::BOOL(0);
+                            if args.IsUserInitiated(&mut user).is_err() || !user.as_bool() {
+                                return Ok(());
+                            }
+                            let Some(local) = path_key.and_then(|key| path_popup_url(&url, key)) else {
+                                return Ok(());
+                            };
+                            url = local;
+                        }
                         let ctrl = ((GetKeyState(VK_CONTROL.0 as i32)
                             | GetAsyncKeyState(VK_CONTROL.0 as i32))
                             as u16
@@ -1005,39 +1035,108 @@ pub fn is_browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool 
     false
 }
 
-static WEEKLY_REPORT_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-pub fn set_weekly_report_dir(root: std::path::PathBuf) {
-    let _ = WEEKLY_REPORT_DIR.set(root);
+#[test]
+fn local_paths_require_the_requesting_view_and_a_drive() {
+    let key = windows::core::GUID::new().unwrap();
+    let popup = |s: &str| format!("{PATH_POPUP}#{key:?}/{s}");
+    let url = popup("D:/My%20Files/a%23b.html");
+    assert_eq!(path_popup_url(&url, key).as_deref(), Some("file:///D:/My%20Files/a%23b.html"));
+    assert!(path_popup_url(&url, windows::core::GUID::new().unwrap()).is_none());
+    for path in ["//server/share", "C:relative", "C:/a:b", "C:/a?b", "https://example.org/"] {
+        assert!(path_popup_url(&popup(path), key).is_none());
+    }
 }
 
-// The URL supplies only a six-digit date. The local directory is opt-in.
-fn weekly_report_url(url: &str, root: Option<&std::path::PathBuf>) -> Option<String> {
-    let date = url.strip_prefix("https://weekly.wolfb.invalid/")?;
-    if date.len() != 6 || !date.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+struct ReportDirs {
+    daily: Option<std::path::PathBuf>,
+    digest: Option<std::path::PathBuf>,
+    x: Option<std::path::PathBuf>,
+}
+
+static REPORT_DIRS: std::sync::OnceLock<ReportDirs> = std::sync::OnceLock::new();
+
+pub fn set_report_dirs(config: &crate::config::Config) {
+    let _ = REPORT_DIRS.set(ReportDirs {
+        daily: config.daily_report_dir.clone(),
+        digest: config.weekly_report_dir.clone(),
+        x: config.x_weekly_report_dir.clone(),
+    });
+}
+
+impl ReportDirs {
+    // Each directory is opt-in. A link supplies only the report type and date.
+    fn resolve(&self, url: &str) -> Option<String> {
+        enum Report { Daily, Weekly, XWeekly }
+        let (root, date, kind) = if let Some(date) = url.strip_prefix("https://daily.wolfb.invalid/") {
+            (self.daily.as_ref()?, date, Report::Daily)
+        } else if let Some(date) = url.strip_prefix("https://weekly.wolfb.invalid/x/") {
+            (self.x.as_ref()?, date, Report::XWeekly)
+        } else {
+            (self.digest.as_ref()?, url.strip_prefix("https://weekly.wolfb.invalid/")?, Report::Weekly)
+        };
+        let digits = if matches!(kind, Report::Weekly) { 6 } else { 8 };
+        if date.len() != digits || !date.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if !root.is_absolute() || !matches!(root.components().next(),
+            Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+            return None;
+        }
+        let file = match kind {
+            Report::Weekly => root.join(format!("週１定点チェック_{date}.html")),
+            Report::Daily | Report::XWeekly => {
+                let day = format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..]);
+                if matches!(kind, Report::Daily) {
+                    root.join(day).join("index.html")
+                } else {
+                    root.join(format!("x_weekly_{day}.html"))
+                }
+            }
+        };
+        Some(crate::config::windows_path_to_file_url(file.to_str()?))
     }
-    let root = root?;
-    if !root.is_absolute() || !matches!(root.components().next(),
-        Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
-        return None;
+}
+
+#[test]
+fn daily_report_uses_its_own_local_directory() {
+    let mut dirs = ReportDirs { daily: None, digest: Some(r"C:\Weekly".into()), x: None };
+    let url = "https://daily.wolfb.invalid/20261229";
+    assert!(dirs.resolve(url).is_none());
+    dirs.daily = Some(r"\\server\share".into());
+    assert!(dirs.resolve(url).is_none());
+    dirs.daily = Some(r"C:\Daily Reports".into());
+    assert_eq!(dirs.resolve(url).unwrap(), "file:///C:/Daily%20Reports/2026-12-29/index.html");
+    for key in ["261229", "2026/229", "20261229/..", "20261229?x", "20261229#x", "2026122a"] {
+        assert!(dirs.resolve(&format!("https://daily.wolfb.invalid/{key}")).is_none());
     }
-    let file = root.join(format!("週１定点チェック_{date}.html"));
-    Some(crate::config::windows_path_to_file_url(file.to_str()?))
 }
 
 #[test]
 fn weekly_report_requires_local_root_and_six_digits() {
-    let root = std::path::PathBuf::from(r"C:\Local Reports");
+    let mut dirs = ReportDirs { daily: None, digest: None, x: None };
     let url = "https://weekly.wolfb.invalid/260101";
-    assert!(weekly_report_url(url, None).is_none());
-    assert!(weekly_report_url(url, Some(&std::path::PathBuf::from(r"\\server\share"))).is_none());
+    assert!(dirs.resolve(url).is_none());
+    dirs.digest = Some(r"\\server\share".into());
+    assert!(dirs.resolve(url).is_none());
+    dirs.digest = Some(r"C:\Local Reports".into());
     for suffix in ["/..", "?path=x", "#fragment", "0"] {
-        assert!(weekly_report_url(&format!("{url}{suffix}"), Some(&root)).is_none());
+        assert!(dirs.resolve(&format!("{url}{suffix}")).is_none());
     }
-    let local = weekly_report_url(url, Some(&root)).unwrap();
+    let local = dirs.resolve(url).unwrap();
     assert!(local.starts_with("file:///C:/Local%20Reports/"));
     assert!(local.ends_with("_260101.html"));
+}
+
+#[test]
+fn x_weekly_report_uses_separate_directory_and_eight_digits() {
+    let mut dirs = ReportDirs { daily: None, digest: Some(r"C:\Digest".into()), x: None };
+    let url = "https://weekly.wolfb.invalid/x/20261219";
+    assert!(dirs.resolve(url).is_none());
+    dirs.x = Some(r"C:\X Reports".into());
+    assert_eq!(dirs.resolve(url).unwrap(), "file:///C:/X%20Reports/x_weekly_2026-12-19.html");
+    for key in ["261219", "2026/219", "20261219/..", "20261219?other", "20261219#x"] {
+        assert!(dirs.resolve(&format!("https://weekly.wolfb.invalid/x/{key}")).is_none());
+    }
 }
 
 pub fn navigate(webview: &ICoreWebView2, url: &str) -> bool {

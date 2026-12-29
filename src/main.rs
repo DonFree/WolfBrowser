@@ -140,9 +140,7 @@ fn main() {
     }
 
     let config = Config::load_fast(&paths.config);
-    if let Some(root) = &config.weekly_report_dir {
-        webview::set_weekly_report_dir(root.clone());
-    }
+    webview::set_report_dirs(&config);
     let launch = LaunchOptions {
         initial_url,
         exit_after_nav,

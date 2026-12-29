@@ -1,6 +1,6 @@
 [package]
 name = "WolfB"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "A Windows desktop browser built with Rust and WebView2"
 license = "MIT"

@@ -18,6 +18,14 @@
 
 By default, new profiles use the Windows download directory. The dictionary lives beside the executable. See [translation](translation.md).
 
-## Optional weekly reports
+## Local paths
 
-The local report shortcut is disabled by default. To enable it, set `weekly_report_dir = 'C:\Reports'` in config.toml while WolfB is closed. A navigation to `https://weekly.wolfb.invalid/YYMMDD` opens `週１定点チェック_YYMMDD.html` under that directory. Only six ASCII digits are accepted. Use a trusted local folder because any page can initiate navigation.
+WolfB links drive paths such as `C:\Reports\today.html` and `D:/Notes/` in web and local page text, including dynamically added messages. Use quotes to delimit ambiguous names. Existing links and editable text are skipped. A user click opens a file URL in a new tab. No per-folder configuration is required. Network shares are excluded.
+
+## Legacy report links
+
+Local report shortcuts are disabled by default. Set the desired directories in config.toml while WolfB is closed. Use trusted local folders because any page can initiate navigation. Dates accept only ASCII digits.
+
+- `daily_report_dir = 'C:\DailyReports'` maps `https://daily.wolfb.invalid/YYYYMMDD` to `YYYY-MM-DD\index.html`.
+- `weekly_report_dir = 'C:\Reports'` maps `https://weekly.wolfb.invalid/YYMMDD` to `週１定点チェック_YYMMDD.html`.
+- `x_weekly_report_dir = 'C:\XReports'` maps `https://weekly.wolfb.invalid/x/YYYYMMDD` to `x_weekly_YYYY-MM-DD.html` using the week start date.

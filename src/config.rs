@@ -109,7 +109,9 @@ pub struct Config {
     pub memory_saver: bool,
     pub expanded_folders: Option<Vec<String>>,
     pub download_dir: String,
+    pub daily_report_dir: Option<PathBuf>,
     pub weekly_report_dir: Option<PathBuf>,
+    pub x_weekly_report_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -124,7 +126,9 @@ impl Default for Config {
             download_dir: directories::UserDirs::new()
                 .and_then(|dirs| dirs.download_dir().map(|p| p.to_string_lossy().into_owned()))
                 .unwrap_or_default(),
+            daily_report_dir: None,
             weekly_report_dir: None,
+            x_weekly_report_dir: None,
         }
     }
 }
