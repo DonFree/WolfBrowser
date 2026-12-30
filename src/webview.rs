@@ -12,6 +12,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED, COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
     COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
     COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED,
@@ -1156,22 +1160,68 @@ pub fn navigate(webview: &ICoreWebView2, url: &str) -> bool {
 
 /// SPEC §5: 軽量な自前エラーページ（ビルトインエラーページ無効時の表示）
 pub fn show_lightweight_error_page(webview: &ICoreWebView2, failed_url: &str, error_code: i32) {
-    let esc_url = html_escape(failed_url);
-    let html = format!(
-        "<!doctype html><meta charset=utf-8><title>読み込みエラー</title>\
-         <style>body{{font-family:'Yu Gothic UI',system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 20px;color:#222;background:#fff}}\
-         h1{{font-size:20px;margin:0 0 8px}}p{{color:#555;font-size:14px;word-break:break-all}}\
-         code{{background:#f2f4f7;padding:2px 6px;border-radius:3px}}\
-         button{{margin-top:16px;padding:7px 16px;border:1px solid #ccc;background:#f7f8fa;cursor:pointer;font-size:14px}}</style>\
-         <h1>ページを表示できません</h1>\
-         <p>{esc_url}</p>\
-         <p>エラーコード: <code>WEB_ERROR_{error_code}</code></p>\
-         <button onclick=\"location.href='{esc_url}'\">再読み込み</button>"
-    );
-    let wide = HSTRING::from(html);
+    let wide = HSTRING::from(error_page_html(failed_url, error_code));
     unsafe {
         let _ = webview.NavigateToString(&wide);
     }
+}
+
+fn error_page_html(failed_url: &str, error_code: i32) -> String {
+    let retry = html_escape(failed_url);
+    let is_web = failed_url.starts_with("https://") || failed_url.starts_with("http://");
+    let address = if is_web {
+        html_escape(failed_url.split(['?', '#']).next().unwrap_or_default())
+    } else {
+        retry.clone()
+    };
+    let warning = match COREWEBVIEW2_WEB_ERROR_STATUS(error_code) {
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS =>
+            "<p>証明書に問題があるため、安全な接続を確立できませんでした。</p>",
+        _ => "",
+    };
+    // Windows の接続確認先を別タブで開き、公衆 Wi-Fi 側の HTTP リダイレクトを受ける。
+    // 失敗した URL や認証パラメータは渡さず、証明書の検証も維持する。
+    let wifi = if is_web {
+        r#"<section><strong>公衆 Wi-Fi をお使いですか？</strong>
+           <p>認証が必要な場合は、別タブで接続を済ませてから、このタブで再読み込みしてください。</p>
+           <a href="http://www.msftconnecttest.com/redirect" target="_blank" rel="noopener noreferrer">Wi-Fi認証画面を開く</a></section>"#
+    } else {
+        ""
+    };
+    format!(
+        "<!doctype html><meta charset=utf-8><title>読み込みエラー</title>\
+         <style>body{{font-family:'Yu Gothic UI',system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 20px;color:#222;background:#fff}}\
+         h1{{font-size:20px;margin:0 0 8px}}p{{color:#555;font-size:14px;overflow-wrap:anywhere}}\
+         code{{background:#f2f4f7;padding:2px 6px;border-radius:3px}}\
+         section{{margin-top:24px;padding-top:20px;border-top:1px solid #ddd}}\
+         button,a{{display:inline-block;padding:7px 16px;border:1px solid #ccc;border-radius:4px;background:#f7f8fa;cursor:pointer;font:inherit;font-size:14px}}\
+         a{{background:#1459ab;color:white;border-color:#1459ab;text-decoration:none}}a:hover{{background:#104988}}</style>\
+         <h1>ページを表示できません</h1>\
+         {warning}<p>{address}</p>\
+         <p>エラーコード: <code>WEB_ERROR_{error_code}</code></p>\
+         <button data-url=\"{retry}\" onclick=\"location.href=this.dataset.url\">再読み込み</button>{wifi}"
+    )
+}
+
+#[test]
+fn wifi_login_keeps_retry_parameters_out_of_portal_link() {
+    let html = error_page_html(
+        "https://example.test/auth?state=a'b&next=1#private",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID.0,
+    );
+    assert!(html.contains("証明書"));
+    assert!(html.contains("<p>https://example.test/auth</p>"));
+    assert_eq!(html.matches("state=").count(), 1);
+    assert!(html.contains(r#"data-url="https://example.test/auth?state=a&#39;b&amp;next=1#private""#));
+    assert!(html.contains(r#"href="http://www.msftconnecttest.com/redirect" target="_blank" rel="noopener noreferrer""#));
+    let http = error_page_html("http://example.test/", 7);
+    assert!(http.contains("Wi-Fi認証"));
+    assert!(!http.contains("証明書"));
+    assert!(!error_page_html("file:///C:/missing.html", 7).contains("Wi-Fi認証"));
 }
 
 #[inline]
