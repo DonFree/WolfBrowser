@@ -7,6 +7,7 @@ WolfB is a Windows browser with a native Rust interface and Microsoft Edge WebVi
 ![Reading a sample article in WolfB](docs/wolfb.png)
 
 - Restore tabs on launch and search bookmarks and browsing history.
+- On supported Precision Touchpads, swipe down and then right with two fingers and lift to close the active tab. Pinned tabs stay open.
 - Select an English word, right-click and press **E** for an offline English–Japanese lookup. Save words to a personal vocabulary list.
 - Optionally configure a DeepL key. When you request a translation with a key configured, WolfB sends the selected word or passage to DeepL.
 

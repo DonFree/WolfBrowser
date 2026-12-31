@@ -1,5 +1,6 @@
 mod bench;
 mod resources;
+mod touchpad;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -48,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN,
+    WM_ACTIVATE, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_MBUTTONDOWN,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN,
     WM_SETCURSOR, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
     WS_CHILD,
@@ -670,6 +671,7 @@ struct PwVaultUi {
 }
 
 struct BrowserState {
+    touchpad: touchpad::Touchpad,
     self_weak: Weak<RefCell<BrowserState>>,
     hwnd: HWND,
     omni_hwnd: HWND,
@@ -6208,6 +6210,7 @@ pub fn run(paths: AppPaths, config: Config, launch: LaunchOptions) -> Result<(),
     let download_dir: Arc<str> = Arc::from(config.download_dir.as_str());
 
     let state = Rc::new(RefCell::new(BrowserState {
+        touchpad: touchpad::Touchpad::default(),
         self_weak: Weak::new(),
         hwnd: HWND::default(),
         omni_hwnd: HWND::default(),
@@ -7639,6 +7642,36 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 if !cs.is_null() {
                     let user_ptr = (*cs).lpCreateParams as isize;
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_ptr);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE | WM_INPUT_DEVICE_CHANGE => {
+                if msg == WM_ACTIVATE {
+                    touchpad::Touchpad::activate(hwnd, wparam.0 & 0xffff != 0);
+                }
+                if let Some(cell) = get_state(hwnd) {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        st.touchpad = touchpad::Touchpad::default();
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_INPUT => {
+                if let Some(cell) = get_state(hwnd) {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        let target = st
+                            .active_tab()
+                            .filter(|t| !t.pinned && !st.closing)
+                            .map(|t| (t.id, st.active_seq));
+                        if let Some(target) = target {
+                            if st.touchpad.input(hwnd, lparam, target) {
+                                let idx = st.active_index;
+                                st.close_tab(idx);
+                            }
+                        } else {
+                            st.touchpad.cancel();
+                        }
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }

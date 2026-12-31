@@ -1,6 +1,6 @@
 [package]
 name = "WolfB"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "A Windows desktop browser built with Rust and WebView2"
 license = "MIT"
@@ -29,6 +29,7 @@ unicode-normalization = "0.1.26"
 webview2-com = "0.39.1"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
